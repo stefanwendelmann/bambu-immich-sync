@@ -49,6 +49,14 @@ test('startup config rejects unsafe or missing values', () => {
  assert.equal(readConfig({...valid,STABILITY_CHECK_INTERVAL:'30'}).stabilityInterval, 30);
  assert.throws(() => readConfig({...valid,STABILITY_CHECK_INTERVAL:'121'}), /STABILITY_CHECK_INTERVAL/);
  assert.throws(() => readConfig({...valid,STABILITY_CHECK_INTERVAL:'30s'}), /STABILITY_CHECK_INTERVAL/);
+ assert.equal(readConfig(valid).syncTrigger, 'interval');
+ assert.equal(readConfig(valid).mqttPort, 8883);
+ assert.equal(readConfig(valid).delayAfterPrint, 60);
+ assert.equal(readConfig({...valid,SYNC_TRIGGER:'mqtt',SYNC_DELAY_AFTER_PRINT:'0'}).delayAfterPrint, 0);
+ assert.throws(() => readConfig({...valid,SYNC_TRIGGER:'event'}), /SYNC_TRIGGER/);
+ assert.throws(() => readConfig({...valid,BAMBU_MQTT_PORT:'65536'}), /BAMBU_MQTT_PORT/);
+ assert.throws(() => readConfig({...valid,SYNC_DELAY_AFTER_PRINT:'-1'}), /SYNC_DELAY_AFTER_PRINT/);
+ assert.throws(() => readConfig({...valid,SYNC_DELAY_AFTER_PRINT:'86401'}), /SYNC_DELAY_AFTER_PRINT/);
 });
 
 test('new stable file downloads once and album verification marks it complete', async () => {

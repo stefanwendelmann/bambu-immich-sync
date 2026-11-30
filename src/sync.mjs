@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { isTimelapse, remoteSignature, remoteJoin, required, shouldProcess } from './helpers.mjs';
+import { createMqttScheduler, startMqttListener } from './mqtt-trigger.mjs';
 
 export function structuredLog(stage, data = {}) {
   const safe = Object.fromEntries(Object.entries(data).filter(([key]) =>
@@ -239,9 +240,17 @@ export function readConfig(env = process.env) {
   const apiKey = requiredEnv(env, 'IMMICH_API_KEY');
   const port = Number(env.BAMBU_FTPS_PORT || 990);
   const interval = Number(env.SYNC_INTERVAL || 300);
+  const syncTrigger = env.SYNC_TRIGGER || 'interval';
+  const mqttPort = Number(env.BAMBU_MQTT_PORT || 8883);
+  const delayAfterPrint = Number(env.SYNC_DELAY_AFTER_PRINT || 60);
   const remotePath = env.BAMBU_REMOTE_PATH || '/timelapse';
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('BAMBU_FTPS_PORT must be a valid TCP port');
   if (!Number.isInteger(interval) || interval < 10) throw new Error('SYNC_INTERVAL must be an integer >= 10');
+  if (!['interval', 'mqtt'].includes(syncTrigger)) throw new Error('SYNC_TRIGGER must be interval or mqtt');
+  if (!Number.isInteger(mqttPort) || mqttPort < 1 || mqttPort > 65535) throw new Error('BAMBU_MQTT_PORT must be a valid TCP port');
+  if (!Number.isInteger(delayAfterPrint) || delayAfterPrint < 0 || delayAfterPrint > 86400) {
+    throw new Error('SYNC_DELAY_AFTER_PRINT must be an integer between 0 and 86400');
+  }
   const stabilityInterval = Number(env.STABILITY_CHECK_INTERVAL || 0);
   if (!Number.isInteger(stabilityInterval) || stabilityInterval < 0 || stabilityInterval > 120) {
     throw new Error('STABILITY_CHECK_INTERVAL must be an integer between 0 (off) and 120');
@@ -253,6 +262,7 @@ export function readConfig(env = process.env) {
   const dataDir = env.DATA_DIR || '/data';
   return {
     host, accessCode, instanceUrl, apiKey, port, interval, stabilityInterval, remotePath,
+    syncTrigger, mqttPort, delayAfterPrint,
     verifyTls: env.BAMBU_TLS_VERIFY === 'true',
     deleteLocal: env.DELETE_LOCAL_AFTER_UPLOAD === 'true',
     albumName: env.IMMICH_ALBUM_NAME || 'Bambu Lab Timelapses',
@@ -277,10 +287,40 @@ async function main() {
   }
   await fs.mkdir(config.dataDir, { recursive: true });
   let stopping = false;
-  process.on('SIGTERM', () => { stopping = true; structuredLog('shutdown_requested', { signal: 'SIGTERM' }); });
-  process.on('SIGINT', () => { stopping = true; structuredLog('shutdown_requested', { signal: 'SIGINT' }); });
+  let shutdownMqtt;
+  const shutdown = signal => {
+    if (stopping) return;
+    stopping = true;
+    structuredLog('shutdown_requested', { signal });
+    shutdownMqtt?.();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 
   const once = process.env.RUN_ONCE === 'true';
+  if (!once && config.syncTrigger === 'mqtt') {
+    await new Promise(resolve => {
+      const scheduler = createMqttScheduler({
+        intervalSeconds: config.interval,
+        delaySeconds: config.delayAfterPrint,
+        runSync: () => syncOnce(config, { isStopping: () => stopping }),
+        log: structuredLog,
+      });
+      const stopListener = startMqttListener(config, {
+        onConnection: connected => scheduler.connectionChanged(connected),
+        onState: state => scheduler.stateChanged(state),
+        onFinished: () => scheduler.printFinished(),
+        log: structuredLog,
+      });
+      shutdownMqtt = () => {
+        stopListener();
+        scheduler.stop().then(resolve);
+      };
+      scheduler.start();
+      if (stopping) shutdownMqtt();
+    });
+    return;
+  }
   do {
     try { await syncOnce(config, { isStopping: () => stopping }); }
     catch (error) {

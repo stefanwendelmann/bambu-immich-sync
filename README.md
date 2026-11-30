@@ -84,6 +84,9 @@ Die übrigen Einstellungen kannst du zunächst auf den Vorgabewerten lassen. Spe
 | `IMMICH_API_KEY` | API-Key des Immich-Kontos, in das importiert werden soll |
 | `IMMICH_ALBUM_NAME` | Zielalbum; wird bei Bedarf angelegt |
 | `SYNC_INTERVAL` | Abstand zwischen Prüfungen in Sekunden; Standard `300` |
+| `SYNC_TRIGGER` | `interval` für regelmäßige Prüfungen oder `mqtt` für zusätzliche Auslösung nach Druckende; Standard `interval` |
+| `BAMBU_MQTT_PORT` | MQTT-TLS-Port des Druckers; Standard `8883` |
+| `SYNC_DELAY_AFTER_PRINT` | Wartezeit nach Druckende in Sekunden (`0` bis `86400`); Standard `60` |
 | `STABILITY_CHECK_INTERVAL` | Wartezeit in Sekunden (`1` bis `120`) für eine zweite Prüfung im selben Durchlauf, siehe [Wann wird ein Video hochgeladen?](#wann-wird-ein-video-hochgeladen); Standard `0` (aus) |
 | `DELETE_LOCAL_AFTER_UPLOAD` | `true` löscht nur die lokale Videokopie nach bestätigtem Upload; Standard `false` |
 | `RUN_ONCE` | `true` führt genau einen Durchlauf aus und beendet den Container; nur für Tests per `docker compose run --rm -e RUN_ONCE=true bambu-immich-sync`, nicht dauerhaft in `.env` setzen; Standard `false` |
@@ -95,6 +98,23 @@ Ein Video wird erst übertragen, wenn es bei zwei Prüfungen unverändert war. S
 
 - **Standard (`STABILITY_CHECK_INTERVAL=0`):** Die zweite Prüfung ist der nächste Durchlauf. Ein neues Video erscheint also frühestens nach einem `SYNC_INTERVAL` in Immich.
 - **Mit `STABILITY_CHECK_INTERVAL`, zum Beispiel `30`:** Findet ein Durchlauf ein neues Video, wartet er die angegebenen Sekunden, prüft erneut und lädt es bei unveränderter Größe und Zeit sofort hoch. Das ist sinnvoll bei einem langen `SYNC_INTERVAL`. Die Frist, in der eine Änderung auffallen kann, ist dann entsprechend kürzer.
+
+#### Optional: Sync nach Druckende
+
+Für eine zusätzliche MQTT-Auslösung direkt durch den Drucker kannst du beispielsweise diese Werte in `.env` setzen:
+
+```dotenv
+SYNC_TRIGGER=mqtt
+SYNC_INTERVAL=21600
+SYNC_DELAY_AFTER_PRINT=60
+STABILITY_CHECK_INTERVAL=30
+```
+
+Der Container abonniert die Statusmeldungen des Druckers auf Port `8883` über TLS 1.2. Er verwendet denselben LAN-Zugriffscode wie FTPS und sendet keine Druckerbefehle. Ein separater MQTT-Broker und eine Seriennummer sind nicht nötig. Nach einem Wechsel von einem aktiven Druckzustand zu `FINISH` oder `FAILED` wartet er `SYNC_DELAY_AFTER_PRINT` Sekunden und startet einen normalen Sync. Eine erste Statusmeldung nach Start oder Wiederverbindung löst selbst keinen Sync aus.
+
+`SYNC_INTERVAL` bleibt als Sicherheitsnetz aktiv. Wenn der Drucker einen laufenden oder pausierten Druck meldet, werden neue zeitgesteuerte Durchläufe übersprungen; ein bereits laufender Durchlauf wird nicht abgebrochen. Beim Start wartet der Container bis zu zehn Sekunden auf einen Status. Bei unbekanntem Status oder unterbrochener MQTT-Verbindung arbeitet er wie im Intervallmodus weiter und protokolliert den Rückfall. Der Container verbindet sich mit zunehmendem Abstand erneut. `RUN_ONCE=true` führt unabhängig von `SYNC_TRIGGER` einen einzelnen sofortigen Durchlauf aus.
+
+Das verringert normalerweise die Anzahl der FTPS-Zugriffe, beseitigt aber nicht nachweislich einen hängenden FTP-Dienst. Das tatsächliche Druckende und die Dauer bis zur fertigen Videodatei können je nach Drucker und Firmware abweichen; prüfe die Logs und passe die Wartezeit bei Bedarf an.
 
 ### 3. Container starten
 
@@ -157,7 +177,7 @@ Passe vor dem Start dieselben Pflichtwerte wie oben in `.env` an.
 
 ## Sicherheit und bekannte Einschränkungen
 
-- `BAMBU_TLS_VERIFY=false` akzeptiert das selbstsignierte Druckerzertifikat ohne Identitätsprüfung. Nutze das nur in einem vertrauenswürdigen privaten Netzwerk. Den FTPS-Port des Druckers niemals öffentlich ins Internet freigeben.
+- `BAMBU_TLS_VERIFY=false` akzeptiert das selbstsignierte Druckerzertifikat bei FTPS und MQTT ohne Identitätsprüfung. Nutze das nur in einem vertrauenswürdigen privaten Netzwerk. FTPS- und MQTT-Port des Druckers niemals öffentlich ins Internet freigeben.
 - Unterstützt wird derzeit implizites FTPS auf Port `990`; getestet wurde der Bambu Lab P2S. Die Verbindung verwendet TLS 1.2 und SNI.
 - Bei Immich muss die URL aus dem Container erreichbar sein. Ein Docker-interner Name wie `immich-server` funktioniert nur, wenn beide Container ein gemeinsames Docker-Netzwerk verwenden.
 - Die Stabilitäts- und Metadatenprüfungen verringern das Risiko einer Übertragung während des Schreibens. FTP-Metadaten können jedoch eine Änderung mit gleicher Größe und gleichem Zeitstempel nicht kryptografisch ausschließen.
@@ -167,6 +187,8 @@ Passe vor dem Start dieselben Pflichtwerte wie oben in `.env` an.
 **Der Container startet nicht:** Prüfe, dass alle Pflichtwerte in `.env` gesetzt sind. Fehlermeldungen zeigt `docker compose logs --tail 100`.
 
 **Drucker nicht erreichbar:** Prüfe DNS/IP-Adresse, Port `990`, den LAN-Zugriffscode und Netzwerk-/Firewallregeln zwischen Docker und Drucker.
+
+**MQTT-Auslösung funktioniert nicht:** Prüfe zusätzlich Port `8883` und suche im Log nach `mqtt_connected`, `mqtt_disconnected`, `mqtt_error` und `print_finished`. Ohne MQTT-Verbindung bleibt der Intervall-Sync aktiv. Ein verpasster Zustandswechsel wird nicht nachträglich als Ereignis ausgelöst.
 
 **Immich nicht erreichbar oder Upload abgelehnt:** Prüfe `IMMICH_INSTANCE_URL`, einschließlich `/api`, sowie API-Key und Berechtigungen des richtigen Immich-Kontos.
 

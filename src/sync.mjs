@@ -87,6 +87,42 @@ export function cliConfirmedAlbumAssignment(result) {
     || /Successfully uploaded [1-9]\d* assets?/i.test(output);
 }
 
+// Resolves to false when a stop was requested before the time was up.
+async function waitSeconds(seconds, isStopping = () => false) {
+  for (let elapsed = 0; elapsed < seconds; elapsed++) {
+    if (isStopping()) return false;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+  return !isStopping();
+}
+
+// With STABILITY_CHECK_INTERVAL set, files that are not yet known to be stable are listed
+// a second time after a short wait, so they do not have to wait for the next sync cycle.
+// Returns the names that were identical in both listings, or null when a stop was requested.
+async function confirmStableInSameCycle(client, config, state, entries, dependencies) {
+  const confirmed = new Set();
+  if (!config.stabilityInterval) return confirmed;
+  const pending = entries.filter(entry => {
+    const uploaded = state.uploaded[entry.name];
+    if (uploaded?.status === 'album-assigned' && uploaded.signature === remoteSignature(entry)) return false;
+    return !shouldProcess(entry, state.observed[entry.name], config.interval);
+  });
+  if (pending.length === 0) return confirmed;
+
+  structuredLog('stability_wait', { count: pending.length, seconds: config.stabilityInterval });
+  const wait = dependencies.waitImpl ?? waitSeconds;
+  if (!await wait(config.stabilityInterval, dependencies.isStopping)) return null;
+
+  const second = new Map((await client.list(config.remotePath))
+    .filter(entry => entry.isFile)
+    .map(entry => [entry.name, remoteSignature(entry)]));
+  for (const entry of pending) {
+    if (second.get(entry.name) === remoteSignature(entry)) confirmed.add(entry.name);
+    else structuredLog('still_changing', { filename: entry.name });
+  }
+  return confirmed;
+}
+
 export async function syncOnce(config, dependencies = {}) {
   const client = dependencies.clientFactory ? dependencies.clientFactory() : new Client(30000);
   await fs.mkdir(config.videoDir, { recursive: true });
@@ -111,11 +147,14 @@ export async function syncOnce(config, dependencies = {}) {
       .filter(entry => entry.isFile && isTimelapse(entry.name));
     structuredLog('discovered', { count: entries.length });
 
+    const confirmed = await confirmStableInSameCycle(client, config, state, entries, dependencies);
+    if (confirmed === null) return;
+
     for (const entry of entries) {
       const name = entry.name;
       const signature = remoteSignature(entry);
       const existing = state.observed[name];
-      const ready = shouldProcess(entry, existing, config.interval);
+      const ready = confirmed.has(name) || shouldProcess(entry, existing, config.interval);
 
       if (!existing || existing.signature !== signature) {
         state.observed[name] = { signature, firstSeenAt: Date.now(), status: 'discovered' };
@@ -203,13 +242,17 @@ export function readConfig(env = process.env) {
   const remotePath = env.BAMBU_REMOTE_PATH || '/timelapse';
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('BAMBU_FTPS_PORT must be a valid TCP port');
   if (!Number.isInteger(interval) || interval < 10) throw new Error('SYNC_INTERVAL must be an integer >= 10');
+  const stabilityInterval = Number(env.STABILITY_CHECK_INTERVAL || 0);
+  if (!Number.isInteger(stabilityInterval) || stabilityInterval < 0 || stabilityInterval > 120) {
+    throw new Error('STABILITY_CHECK_INTERVAL must be an integer between 0 (off) and 120');
+  }
   if (!remotePath.startsWith('/')) throw new Error('BAMBU_REMOTE_PATH must be absolute');
   let parsedUrl;
   try { parsedUrl = new URL(instanceUrl); } catch { throw new Error('IMMICH_INSTANCE_URL must be an absolute HTTP(S) URL'); }
   if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw new Error('IMMICH_INSTANCE_URL must use HTTP or HTTPS');
   const dataDir = env.DATA_DIR || '/data';
   return {
-    host, accessCode, instanceUrl, apiKey, port, interval, remotePath,
+    host, accessCode, instanceUrl, apiKey, port, interval, stabilityInterval, remotePath,
     verifyTls: env.BAMBU_TLS_VERIFY === 'true',
     deleteLocal: env.DELETE_LOCAL_AFTER_UPLOAD === 'true',
     albumName: env.IMMICH_ALBUM_NAME || 'Bambu Lab Timelapses',
@@ -239,7 +282,7 @@ async function main() {
 
   const once = process.env.RUN_ONCE === 'true';
   do {
-    try { await syncOnce(config); }
+    try { await syncOnce(config, { isStopping: () => stopping }); }
     catch (error) {
       structuredLog('sync_cycle_failed', { error: error.message });
       if (once) process.exitCode = 1;

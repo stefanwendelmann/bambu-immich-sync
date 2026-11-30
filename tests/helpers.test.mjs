@@ -44,6 +44,11 @@ test('startup config rejects unsafe or missing values', () => {
  assert.throws(() => readConfig({BAMBU_HOST:'',BAMBU_ACCESS_CODE:'x',IMMICH_INSTANCE_URL:'http://immich/api',IMMICH_API_KEY:'x'}), /Missing required/);
  assert.throws(() => readConfig({BAMBU_HOST:'printer',BAMBU_ACCESS_CODE:'x',IMMICH_INSTANCE_URL:'not-a-url',IMMICH_API_KEY:'x'}), /absolute HTTP/);
  assert.throws(() => readConfig({BAMBU_HOST:'printer',BAMBU_ACCESS_CODE:'x',IMMICH_INSTANCE_URL:'http://immich/api',IMMICH_API_KEY:'x',BAMBU_REMOTE_PATH:'timelapse'}), /must be absolute/);
+ const valid = {BAMBU_HOST:'printer',BAMBU_ACCESS_CODE:'x',IMMICH_INSTANCE_URL:'http://immich/api',IMMICH_API_KEY:'x'};
+ assert.equal(readConfig(valid).stabilityInterval, 0);
+ assert.equal(readConfig({...valid,STABILITY_CHECK_INTERVAL:'30'}).stabilityInterval, 30);
+ assert.throws(() => readConfig({...valid,STABILITY_CHECK_INTERVAL:'121'}), /STABILITY_CHECK_INTERVAL/);
+ assert.throws(() => readConfig({...valid,STABILITY_CHECK_INTERVAL:'30s'}), /STABILITY_CHECK_INTERVAL/);
 });
 
 test('new stable file downloads once and album verification marks it complete', async () => {
@@ -154,4 +159,55 @@ test('Immich CLI receives safe argument array and supported album flag', async (
 test('CLI duplicate/album update explicitly confirms album assignment', () => {
  assert.equal(cliConfirmedAlbumAssignment({stdout:'Found 0 new files and 1 duplicate\nSuccessfully updated 1 asset'}), true);
  assert.equal(cliConfirmedAlbumAssignment({stdout:'Upload failed'}), false);
+});
+
+// Shared setup for the same-cycle stability check (STABILITY_CHECK_INTERVAL).
+async function stabilityFixture(listings) {
+ const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'bambu-stability-'));
+ const calls = {lists:0, waits:[], downloads:0, uploads:0};
+ const client = {
+  async access() {},
+  async list() { return listings[Math.min(calls.lists++, listings.length - 1)]; },
+  async downloadTo(partial) { calls.downloads++; await fs.writeFile(partial, 'hello'); },
+  close() {},
+ };
+ const config = {host:'printer',accessCode:'secret',instanceUrl:'http://immich/api',apiKey:'key',port:990,interval:1800,stabilityInterval:30,remotePath:'/timelapse',verifyTls:false,deleteLocal:false,albumName:'Test',videoDir:path.join(dir,'videos'),stateFile:path.join(dir,'state.json')};
+ const dependencies = {
+  clientFactory: () => client,
+  waitImpl: async seconds => { calls.waits.push(seconds); return true; },
+  uploadImpl: async () => { calls.uploads++; },
+  verifyAlbumImpl: async () => true,
+ };
+ return {calls, config, dependencies};
+}
+
+test('stability check interval uploads a new file in its first cycle', async () => {
+ const entry = {name:'video_test.mp4',isFile:true,size:5,rawModifiedAt:'stamp'};
+ const {calls, config, dependencies} = await stabilityFixture([[entry]]);
+ await syncOnce(config, dependencies);
+ assert.deepEqual(calls.waits, [30]);
+ assert.equal(calls.uploads, 1);
+ assert.equal((await loadState(config.stateFile)).uploaded[entry.name].status, 'album-assigned');
+
+ // Nothing is pending any more, so later cycles must not pause.
+ await syncOnce(config, dependencies);
+ assert.deepEqual(calls.waits, [30]);
+ assert.equal(calls.uploads, 1);
+});
+
+test('stability check interval leaves a file alone that changed between the two listings', async () => {
+ const first = {name:'video_test.mp4',isFile:true,size:5,rawModifiedAt:'stamp'};
+ const {calls, config, dependencies} = await stabilityFixture([[first], [{...first,size:9}]]);
+ await syncOnce(config, dependencies);
+ assert.deepEqual(calls.waits, [30]);
+ assert.equal(calls.downloads, 0);
+ assert.equal(calls.uploads, 0);
+});
+
+test('stop request during the stability wait ends the cycle without transfers', async () => {
+ const entry = {name:'video_test.mp4',isFile:true,size:5,rawModifiedAt:'stamp'};
+ const {calls, config, dependencies} = await stabilityFixture([[entry]]);
+ await syncOnce(config, {...dependencies, waitImpl: async () => false});
+ assert.equal(calls.lists, 1);
+ assert.equal(calls.uploads, 0);
 });

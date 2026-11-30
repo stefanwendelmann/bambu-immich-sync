@@ -84,7 +84,17 @@ Die übrigen Einstellungen kannst du zunächst auf den Vorgabewerten lassen. Spe
 | `IMMICH_API_KEY` | API-Key des Immich-Kontos, in das importiert werden soll |
 | `IMMICH_ALBUM_NAME` | Zielalbum; wird bei Bedarf angelegt |
 | `SYNC_INTERVAL` | Abstand zwischen Prüfungen in Sekunden; Standard `300` |
+| `STABILITY_CHECK_INTERVAL` | Wartezeit in Sekunden (`1` bis `120`) für eine zweite Prüfung im selben Durchlauf, siehe [Wann wird ein Video hochgeladen?](#wann-wird-ein-video-hochgeladen); Standard `0` (aus) |
 | `DELETE_LOCAL_AFTER_UPLOAD` | `true` löscht nur die lokale Videokopie nach bestätigtem Upload; Standard `false` |
+| `RUN_ONCE` | `true` führt genau einen Durchlauf aus und beendet den Container; nur für Tests per `docker compose run --rm -e RUN_ONCE=true bambu-immich-sync`, nicht dauerhaft in `.env` setzen; Standard `false` |
+| `DATA_DIR` | Ordner im Container für Status und Videos; Standard `/data` |
+
+#### Wann wird ein Video hochgeladen?
+
+Ein Video wird erst übertragen, wenn es bei zwei Prüfungen unverändert war. So wird keine Datei hochgeladen, die der Drucker noch schreibt.
+
+- **Standard (`STABILITY_CHECK_INTERVAL=0`):** Die zweite Prüfung ist der nächste Durchlauf. Ein neues Video erscheint also frühestens nach einem `SYNC_INTERVAL` in Immich.
+- **Mit `STABILITY_CHECK_INTERVAL`, zum Beispiel `30`:** Findet ein Durchlauf ein neues Video, wartet er die angegebenen Sekunden, prüft erneut und lädt es bei unveränderter Größe und Zeit sofort hoch. Das ist sinnvoll bei einem langen `SYNC_INTERVAL`. Die Frist, in der eine Änderung auffallen kann, ist dann entsprechend kürzer.
 
 ### 3. Container starten
 
@@ -103,7 +113,7 @@ Docker lädt das veröffentlichte Image `stefanwendelmann/bambu-immich-sync:late
 docker compose logs -f --tail 50
 ```
 
-Beim Start sollte ein `discovered`-Eintrag erscheinen. Eine Datei wird erst importiert, wenn sie bei mindestens zwei Prüfungen über die Stabilitätsfrist unverändert geblieben ist. Mit dem Standardintervall kann das bis zu etwa fünf Minuten oder länger dauern. Beim erfolgreichen Import erscheinen `upload_start` und `upload_complete`.
+Beim Start sollte ein `discovered`-Eintrag erscheinen. Ein neues Video wird erst nach einer zweiten Prüfung importiert: in der Voreinstellung beim nächsten Durchlauf, also nach etwa fünf Minuten, mit `STABILITY_CHECK_INTERVAL` schon im selben Durchlauf. Beim erfolgreichen Import erscheinen `upload_start` und `upload_complete`.
 
 Mit `Ctrl+C` beendest du nur die Log-Anzeige, nicht den Container. Den Containerstatus kannst du so prüfen:
 
@@ -160,7 +170,7 @@ Passe vor dem Start dieselben Pflichtwerte wie oben in `.env` an.
 
 **Immich nicht erreichbar oder Upload abgelehnt:** Prüfe `IMMICH_INSTANCE_URL`, einschließlich `/api`, sowie API-Key und Berechtigungen des richtigen Immich-Kontos.
 
-**Noch kein Upload im Album:** Ein neu entdecktes Video muss erst die Stabilitätsfrist abwarten. Prüfe danach erneut die Logs auf `upload_complete`.
+**Noch kein Upload im Album:** Ein neu entdecktes Video wird erst nach einer zweiten Prüfung hochgeladen, in der Voreinstellung beim nächsten Durchlauf. Prüfe danach erneut die Logs auf `upload_complete`, oder setze `STABILITY_CHECK_INTERVAL`.
 
 **Konfiguration geändert:** Container mit `docker compose up -d --force-recreate` neu erstellen.
 
